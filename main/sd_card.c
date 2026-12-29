@@ -1,6 +1,7 @@
 #include "esp_log.h"
 #include "esp_vfs_fat.h"
 #include "sdmmc_cmd.h"
+#include "diskio_sdmmc.h"
 #include "driver/sdspi_host.h"
 #include "driver/spi_common.h"
 
@@ -10,10 +11,16 @@
 static const char *TAG = "sd_card";
 
 static bool s_mounted;
+static int s_drive = -1;
 
 bool sd_card_is_mounted(void)
 {
     return s_mounted;
+}
+
+int sd_card_drive(void)
+{
+    return s_drive;
 }
 
 esp_err_t sd_card_mount(void)
@@ -58,6 +65,7 @@ esp_err_t sd_card_mount(void)
         return ret;
     }
     sdmmc_card_print_info(stdout, card);
+    s_drive = ff_diskio_get_pdrv_card(card);
     s_mounted = true;
     return ESP_OK;
 }

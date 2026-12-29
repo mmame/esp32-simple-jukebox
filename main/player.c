@@ -56,8 +56,11 @@ static int s_volume = DEFAULT_VOLUME;
 static uint8_t s_in[IN_BUF_SIZE];
 static short s_pcm[PCM_SAMPLES];
 
+/* NULL if there is nothing to play at this position */
 static const char *track_path(size_t pos)
 {
+    if (s_shuffle ? (!s_entries || !s_albums || pos >= s_n_entries) : (!s_album || pos >= s_album->n_tracks))
+        return NULL;
     if (s_shuffle)
     {
         uint32_t e = s_entries[pos];
@@ -68,7 +71,7 @@ static const char *track_path(size_t pos)
 
 static size_t play_count(void)
 {
-    return s_shuffle ? s_n_entries : s_album->n_tracks;
+    return s_shuffle ? s_n_entries : s_album ? s_album->n_tracks : 0;
 }
 
 /* Album index and track number (inside that album) of the current play position. */
@@ -266,6 +269,10 @@ static bool handle_cmd(const cmd_t *c)
                 s_album = &s_albums[album];     /* back to the album order, continue after this track */
                 s_track = track;
             }
+            else
+            {
+                s_track = 0;        /* s_track was a position in the shuffle order, not a track number */
+            }
             s_shuffle = false;
         }
         notify();
@@ -440,7 +447,15 @@ static void player_task(void *arg)
             handle_cmd(&cmd);
             continue;
         }
-        if (play_file(track_path(s_track)) && s_state == PLAYER_PLAYING)
+        const char *path = track_path(s_track);
+        if (!path)
+        {
+            s_state = PLAYER_STOPPED;
+            s_track = 0;
+            notify();
+            continue;
+        }
+        if (play_file(path) && s_state == PLAYER_PLAYING)
         {
             if (s_track + 1 < play_count())
             {
@@ -465,7 +480,7 @@ static void player_task(void *arg)
 esp_err_t player_init(player_event_cb_t cb)
 {
     s_cb = cb;
-    s_queue = xQueueCreate(8, sizeof(cmd_t));
+    s_queue = xQueueCreate(16, sizeof(cmd_t));
     s_reset_sem = xSemaphoreCreateBinary();
     if (!s_queue || !s_reset_sem)
         return ESP_ERR_NO_MEM;
@@ -503,7 +518,10 @@ esp_err_t player_init(player_event_cb_t cb)
 static void send(cmd_id_t id, const library_album_t *album, size_t track)
 {
     cmd_t c = { .id = id, .album = album, .track = track };
-    xQueueSend(s_queue, &c, 0);
+    /* The player looks at the queue between two frames (every 26 ms), or after opening a file. Waiting a moment is better than
+     * losing a command: a lost CMD_STOP or CMD_LIBRARY leaves the UI and the player with different ideas of what is playing. */
+    if (xQueueSend(s_queue, &c, pdMS_TO_TICKS(200)) != pdTRUE)
+        ESP_LOGW(TAG, "command %d lost", (int)id);
 }
 
 void player_play_album(const library_album_t *album, size_t track)
@@ -522,12 +540,11 @@ void player_prev(void)         { send(CMD_PREV, NULL, 0); }
 void player_volume_up(void)    { send(CMD_VOL_UP, NULL, 0); }
 void player_volume_down(void)  { send(CMD_VOL_DOWN, NULL, 0); }
 
-void player_reset(void)
+bool player_reset(void)
 {
     cmd_t c = { .id = CMD_RESET };
     xSemaphoreTake(s_reset_sem, 0);
-    if (xQueueSend(s_queue, &c, pdMS_TO_TICKS(100)) == pdTRUE)
-        xSemaphoreTake(s_reset_sem, pdMS_TO_TICKS(2000));
+    return xQueueSend(s_queue, &c, pdMS_TO_TICKS(1000)) == pdTRUE && xSemaphoreTake(s_reset_sem, pdMS_TO_TICKS(5000)) == pdTRUE;
 }
 
 int player_volume(void)

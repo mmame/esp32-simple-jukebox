@@ -14,7 +14,9 @@ static const char *TAG = "upload_mode";
 esp_err_t upload_mode_start(upload_info_t *info, void (*on_done)(void))
 {
     memset(info, 0, sizeof(*info));
-    player_reset();     /* audio and the SD card bus are needed for the upload, and the album list gets replaced */
+    if (!player_reset())
+        return ESP_ERR_TIMEOUT;
+    /* audio and the SD card bus are needed for the upload, and the album list gets replaced */
 
     esp_err_t ret = sd_card_mount();    /* no-op if already mounted, retries if the card was missing at boot */
     if (ret != ESP_OK)

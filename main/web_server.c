@@ -19,6 +19,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "crashlog.h"
 #include "sd_card.h"
 #include "settings.h"
 #include "volume_pot.h"
@@ -41,6 +42,8 @@ extern const uint8_t lame_js_end[] asm("_binary_lame_min_js_end");
 
 static httpd_handle_t s_server;
 static void (*s_on_done)(void);
+static unsigned s_requests, s_failed, s_slow_ms;     /* for /api/diag */
+static char s_slow_url[24];
 static char s_last_error[96];   /* last failed upload or update, for /api/diag; only fixed texts, no user input */
 
 /* ---------- helpers ---------- */
@@ -198,6 +201,47 @@ static void jstr(jout_t *j, const char *s)
     jraw(j, "\"");
 }
 
+/* FatFs directly instead of readdir() + stat(): the directory entry already has the size, while stat() searches the whole
+ * path again for every single track. */
+static void list_album(jout_t *j, const char *name)
+{
+    char path[272];
+    FF_DIR dir;
+    FILINFO f;
+    unsigned long cover_size = 0;
+    bool first = true;
+
+    jraw(j, "{\"name\":");
+    jstr(j, name);
+    jraw(j, ",\"tracks\":[");
+    snprintf(path, sizeof(path), "%d:/%s", sd_card_drive(), name);
+    if (f_opendir(&dir, path) == FR_OK)
+    {
+        while (!j->err && f_readdir(&dir, &f) == FR_OK && f.fname[0])
+        {
+            size_t n = strlen(f.fname);
+            if (strcasecmp(f.fname, "cover.jpg") == 0)
+            {
+                cover_size = (unsigned long)f.fsize;
+            }
+            else if (n > 4 && strcasecmp(f.fname + n - 4, ".mp3") == 0 && f.fname[0] != '.' && !(f.fattrib & AM_DIR))
+            {
+                char num[48];
+                jraw(j, first ? "{\"name\":" : ",{\"name\":");
+                first = false;
+                jstr(j, f.fname);
+                snprintf(num, sizeof(num), ",\"size\":%lu}", (unsigned long)f.fsize);
+                jraw(j, num);
+            }
+        }
+        f_closedir(&dir);
+    }
+    /* cover_v (the file size) goes into the cover URL, so the browser can cache covers and still notices a new one */
+    char tail[64];
+    snprintf(tail, sizeof(tail), "],\"cover\":%s,\"cover_v\":%lu}", cover_size ? "true" : "false", cover_size);
+    jraw(j, tail);
+}
+
 static esp_err_t api_albums(httpd_req_t *req)
 {
     jout_t *j = malloc(sizeof(jout_t));
@@ -212,62 +256,22 @@ static esp_err_t api_albums(httpd_req_t *req)
     DIR *dir = opendir(SD_MOUNT_POINT);
     struct dirent *e;
     bool first_album = true;
-    while (dir && (e = readdir(dir)) != NULL && !j->err)
+    while (dir && !j->err && (e = readdir(dir)) != NULL)
     {
         if (e->d_type != DT_DIR || e->d_name[0] == '.' || strcmp(e->d_name, "System Volume Information") == 0)
             continue;
-
         if (!first_album)
             jraw(j, ",");
         first_album = false;
-        jraw(j, "{\"name\":");
-        jstr(j, e->d_name);
-        jraw(j, ",\"tracks\":[");
-
-        bool first_track = true;
-        unsigned long cover_size = 0;
-        char path[272];     /* mount point + longest FAT name */
-        snprintf(path, sizeof(path), SD_MOUNT_POINT "/%s", e->d_name);
-        DIR *ad = opendir(path);
-        struct dirent *f;
-        while (ad && (f = readdir(ad)) != NULL && !j->err)
-        {
-            size_t n = strlen(f->d_name);
-            if (strcasecmp(f->d_name, "cover.jpg") == 0)
-            {
-                char cp[560];
-                struct stat cs;
-                snprintf(cp, sizeof(cp), "%s/%s", path, f->d_name);
-                cover_size = stat(cp, &cs) == 0 ? (unsigned long)cs.st_size : 0UL;
-            }
-            else if (n > 4 && strcasecmp(f->d_name + n - 4, ".mp3") == 0 && f->d_name[0] != '.')
-            {
-                char fp[560];
-                char num[48];
-                struct stat st;
-                snprintf(fp, sizeof(fp), "%s/%s", path, f->d_name);
-                if (!first_track)
-                    jraw(j, ",");
-                first_track = false;
-                jraw(j, "{\"name\":");
-                jstr(j, f->d_name);
-                snprintf(num, sizeof(num), ",\"size\":%lu}", stat(fp, &st) == 0 ? (unsigned long)st.st_size : 0UL);
-                jraw(j, num);
-            }
-        }
-        if (ad)
-            closedir(ad);
-        /* cover_v (the file size) goes into the cover URL, so the browser can cache covers and still notices a new one */
-        char tail[64];
-        snprintf(tail, sizeof(tail), "],\"cover\":%s,\"cover_v\":%lu}", cover_size ? "true" : "false", cover_size);
-        jraw(j, tail);
+        list_album(j, e->d_name);
     }
     if (dir)
         closedir(dir);
     jraw(j, "]");
+    jflush(j);      /* the free space can take a while the first time: FatFs may have to count the clusters */
 
     uint64_t total = 0, free_bytes = 0;
-    if (esp_vfs_fat_info(SD_MOUNT_POINT, &total, &free_bytes) == ESP_OK)
+    if (!j->err && esp_vfs_fat_info(SD_MOUNT_POINT, &total, &free_bytes) == ESP_OK)
     {
         char num[96];
         snprintf(num, sizeof(num), ",\"total\":%llu,\"free\":%llu", (unsigned long long)total, (unsigned long long)free_bytes);
@@ -565,16 +569,33 @@ static esp_err_t api_diag(httpd_req_t *req)
     const uint32_t internal = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
     wifi_ap_stats_t w;
     wifi_ap_get_stats(&w);
-    char json[448];
-    snprintf(json, sizeof(json),
+    static const struct { const char *task, *key; } stacks[] = {
+        { "lvgl_port_task", "ui" }, { "swdraw", "draw" }, { "httpd", "web" }, { "player", "player" } };
+    const size_t size = 1200;
+    char *json = malloc(size);
+    if (!json)
+        return httpd_resp_send_500(req);
+    size_t n = snprintf(json, size,
              "{\"uptime_s\":%lld,\"reset\":\"%s\",\"ram_free\":%u,\"ram_min\":%u,\"ram_block\":%u,\"psram_free\":%u,"
-             "\"clients\":%d,\"rssi\":%d,\"drops\":%u,\"last_reason\":%d,\"last_error\":\"%s\"}",
+             "\"clients\":%d,\"rssi\":%d,\"drops\":%u,\"last_reason\":%d,\"last_error\":\"%s\","
+             "\"requests\":%u,\"failed\":%u,\"slow_ms\":%u,\"slow_url\":\"%s\",\"stack\":{",
              (long long)(esp_timer_get_time() / 1000000), reset_reason(), (unsigned)heap_caps_get_free_size(internal),
              (unsigned)heap_caps_get_minimum_free_size(internal), (unsigned)heap_caps_get_largest_free_block(internal),
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM), w.clients, w.rssi, w.drops, w.last_reason, s_last_error);
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM), w.clients, w.rssi, w.drops, w.last_reason, s_last_error,
+             s_requests, s_failed, s_slow_ms, s_slow_url);
+    for (size_t i = 0; i < sizeof(stacks) / sizeof(stacks[0]); i++)     /* bytes that were never used */
+    {
+        TaskHandle_t t = xTaskGetHandle(stacks[i].task);
+        n += snprintf(json + n, size - n, "%s\"%s\":%d", i ? "," : "", stacks[i].key, t ? (int)uxTaskGetStackHighWaterMark(t) : -1);
+    }
+    n += snprintf(json + n, size - n, "},\"crash\":\"");
+    crashlog_text(json + n, size - n - 4);
+    strcat(json, "\"}");
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    return httpd_resp_sendstr(req, json);
+    esp_err_t ret = httpd_resp_sendstr(req, json);
+    free(json);
+    return ret;
 }
 
 /* Battery state for the page: {"present":false} or voltage (smoothed, instantaneous), ADC input voltage and percent. */
@@ -719,6 +740,24 @@ static esp_err_t api_done(httpd_req_t *req)
 
 /* ---------- server ---------- */
 
+/* Every request comes through here (user_ctx = the real handler): counts them and remembers the slowest GET. */
+static esp_err_t dispatch(httpd_req_t *req)
+{
+    int64_t t0 = esp_timer_get_time();
+    esp_err_t ret = ((esp_err_t (*)(httpd_req_t *))req->user_ctx)(req);
+    unsigned ms = (unsigned)((esp_timer_get_time() - t0) / 1000);
+    s_requests++;
+    if (ret != ESP_OK)
+        s_failed++;
+    if (req->method == HTTP_GET && ms > s_slow_ms)
+    {
+        s_slow_ms = ms;
+        size_t n = strcspn(req->uri, "?");      /* only registered paths get here, so nothing to escape */
+        snprintf(s_slow_url, sizeof(s_slow_url), "%.*s", (int)n, req->uri);
+    }
+    return ret;
+}
+
 esp_err_t web_server_start(void (*on_done)(void))
 {
     if (s_server)
@@ -726,7 +765,7 @@ esp_err_t web_server_start(void (*on_done)(void))
     s_on_done = on_done;
 
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-    cfg.stack_size = 8192;
+    cfg.stack_size = 10240;
     cfg.core_id = 1;        // core 0 is busy with the display refill interrupt
     cfg.max_uri_handlers = 24;
     /* Browsers open up to 6 connections at once. With fewer sockets than that the server keeps closing connections the
@@ -767,7 +806,12 @@ esp_err_t web_server_start(void (*on_done)(void))
         { .uri = "/api/done",      .method = HTTP_POST,   .handler = api_done },
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++)
-        httpd_register_uri_handler(s_server, &uris[i]);
+    {
+        httpd_uri_t u = uris[i];
+        u.user_ctx = (void *)u.handler;
+        u.handler = dispatch;
+        httpd_register_uri_handler(s_server, &u);
+    }
     return ESP_OK;
 }
 

@@ -47,9 +47,11 @@
   nav button { border:0; border-bottom:3px solid transparent; border-radius:0; background:none; padding:10px 16px; color:var(--mute); }
   nav button[aria-selected=true] { color:var(--ink); border-bottom-color:var(--accent); font-weight:600; }
   .tab[hidden] { display:none; }
+  #wait { position:fixed; left:50%; bottom:16px; transform:translateX(-50%); padding:8px 16px; border-radius:8px; background:var(--ink); color:var(--bg); z-index:3; }
 </style>
 </head>
 <body>
+<div id="wait" hidden>Waiting for the player ...</div>
 <main>
   <header>
     <h1>Music Player</h1>
@@ -203,10 +205,14 @@ let closing = false;        // "Done" was pressed: nothing new is started
 function xhrOnce(method, url, body, onprog, stallMs) {
   return new Promise((resolve, reject) => {
     const x = new XMLHttpRequest();
-    let sent = 0, timer;
-    const lost = msg => { clearTimeout(timer); reject(Object.assign(new Error(msg), { lost: true, sent })); };
+    let sent = 0, timer, slow;
+    const end = () => { clearTimeout(timer); clearTimeout(slow); $("wait").hidden = true; };
+    const lost = msg => { end(); reject(Object.assign(new Error(msg), { lost: true, sent })); };
     // gives up when nothing moves any more, instead of waiting forever
-    const alive = () => { clearTimeout(timer); timer = setTimeout(() => { lost("the player does not answer"); x.abort(); }, stallMs); };
+    const alive = () => {
+      clearTimeout(timer); clearTimeout(slow); $("wait").hidden = true;
+      slow = setTimeout(() => $("wait").hidden = false, 3000);
+      timer = setTimeout(() => { lost("the player does not answer"); x.abort(); }, stallMs); };
     x.open(method, url);
     x.upload.onprogress = e => {
       alive();
@@ -216,7 +222,7 @@ function xhrOnce(method, url, body, onprog, stallMs) {
     };
     x.onprogress = alive;
     x.onload = () => {
-      clearTimeout(timer);
+      end();
       x.status < 300 ? resolve(x.responseText) : reject(new Error(x.responseText || "HTTP " + x.status));
     };
     x.onerror = () => lost(LOST);
@@ -238,7 +244,7 @@ function xhr(method, url, body, onprog, tries = 1, stallMs = 60000) {
     }
   });
 }
-const getJson = async url => JSON.parse(await xhr("GET", url, null, null, 3, 20000));
+const getJson = async url => JSON.parse(await xhr("GET", url, null, null, 3, 12000));
 const postJson = async url => JSON.parse(await xhr("POST", url, null, null, 2, 20000));
 
 /* ---------- covers: one after the other, only those on the screen, never during an upload ---------- */
@@ -254,7 +260,7 @@ const coverSeen = new IntersectionObserver(entries => {
 function loadCover(img) {
   return new Promise(res => {
     const done = ok => { clearTimeout(timer); img.onload = img.onerror = null; if (!ok) img.removeAttribute("src"); res(ok); };
-    const timer = setTimeout(() => done(false), 15000);
+    const timer = setTimeout(() => done(false), 10000);
     img.onload = () => done(true);
     img.onerror = () => done(false);
     img.src = img.dataset.src;
@@ -277,7 +283,7 @@ function setBusy(b) { busy = b; $("upload").disabled = $("fw-go").disabled = b; 
 /* ---------- library list ---------- */
 
 async function refresh() {
-  library = JSON.parse(await xhr("GET", "/api/albums", null, null, 3, 60000));
+  library = JSON.parse(await xhr("GET", "/api/albums", null, null, 3, 30000));
   library.albums.sort((a, b) => a.name.localeCompare(b.name));
 
   const used = library.total - library.free;
@@ -681,7 +687,10 @@ async function loadDiag() {
       `Devices that left the Wi-Fi: ${d.drops}` + (d.drops ? ` (last reason code ${d.last_reason})` : ""),
       `Internal memory: ${kb(d.ram_free)} free, lowest ${kb(d.ram_min)}, largest block ${kb(d.ram_block)}; PSRAM: ${kb(d.psram_free)} free`,
       `Running for ${Math.floor(d.uptime_s / 60)} min, last start: ${d.reset}`,
-      `Last failed upload: ${d.last_error || "none"}`].join("\n");
+      `Requests: ${d.requests}, failed: ${d.failed}, slowest: ${(d.slow_ms / 1000).toFixed(1)} s (${d.slow_url || "-"})`,
+      `Unused stack: ${Object.entries(d.stack).map(([k, v]) => k + " " + v).join(", ")} bytes`,
+      `Last failed upload: ${d.last_error || "none"}`,
+      `Crashes: ${d.crash || "none since power-up"}`].join("\n");
   } catch (e) { $("diag").textContent = "Cannot read the values: " + e.message; }
 }
 $("diag-go").onclick = loadDiag;

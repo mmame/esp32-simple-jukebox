@@ -5,6 +5,7 @@
 #include "driver/i2c_master.h"
 #include "lvgl.h"
 
+#include "crashlog.h"
 #include "display_board.h"
 #include "sd_card.h"
 #include "library.h"
@@ -17,6 +18,7 @@ static const char *TAG = "musicplayer";
 
 void app_main(void)
 {
+    crashlog_init();
     /* first of all: the I2S clocks run (silence) as early as the code can, so the amplifier does not play noise
      * while the rest of the system starts up */
     ESP_ERROR_CHECK(player_init(ui_player_event));
@@ -30,7 +32,9 @@ void app_main(void)
              (unsigned)esp_get_free_heap_size());
 
     i2c_master_bus_handle_t i2c_master = board_i2c_master();
+    lv_lock();          /* the LVGL task is already running */
     board_touch_init(i2c_master);
+    lv_unlock();
     volume_pot_init(i2c_master);        /* optional: potentiometer on an ADS1115 */
 
     size_t n_albums = 0;

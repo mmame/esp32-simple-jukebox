@@ -29,6 +29,9 @@ jobs:
           idf.py build
           grep -E 'SPIRAM_TRY_ALLOCATE|STATIC_[RT]X_BUFFER|RX_BA_WIN|LWIP_MAX_SOCKETS|LWIP_TCP_(WND|SND)|BOUNCE_BUFFER' sdkconfig
           idf.py size
+          echo "::group::Symbol table (for crash addresses)"
+          xtensa-esp32s3-elf-nm -nC --defined-only build/esp32-cyd-musicplayer.elf | grep -i ' [tw] ' | cut -c1-90
+          echo "::endgroup::"
           mkdir -p release
           cp build/esp32-cyd-musicplayer.bin release/esp32-cyd-musicplayer-ota.bin
           idf.py merge-bin -o "$PWD/release/esp32-cyd-musicplayer-full.bin" -f raw
@@ -39,3 +42,8 @@ jobs:
           name: firmware
           path: release/*.bin
           if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debug-symbols
+          path: build/esp32-cyd-musicplayer.elf

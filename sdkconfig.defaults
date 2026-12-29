@@ -20,6 +20,11 @@ CONFIG_LV_USE_FS_STDIO=y
 CONFIG_LV_FS_STDIO_LETTER=83
 CONFIG_LV_FS_STDIO_PATH=""
 CONFIG_LV_USE_TJPGD=y
+# LVGL's JPEG decoder puts a 4 KB buffer on the stack, on top of the touch event and the SD card access. With 8 KB stacks the
+# first look at a new cover could overflow the stack (random crashes while browsing albums).
+CONFIG_LVGL_TASK_STACK_SIZE=16
+CONFIG_LV_DRAW_THREAD_STACK_SIZE=12288
+CONFIG_FREERTOS_WATCHPOINT_END_OF_STACK=y
 CONFIG_LV_CACHE_DEF_SIZE=4194304
 CONFIG_LV_IMAGE_HEADER_CACHE_DEF_CNT=128
 

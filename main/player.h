@@ -43,5 +43,6 @@ void player_volume_down(void);
 /** Sets the volume directly, 0..PLAYER_VOLUME_MAX (volume pot). */
 void player_set_volume(int level);
 int player_volume(void);
-/** Stops and forgets the album; blocks until done. Call before library_scan(), which frees the album. */
-void player_reset(void);
+/** Stops and forgets the album; blocks until done. Call before library_scan(), which frees the album.
+ *  false: the player did not answer, the library must stay as it is. */
+bool player_reset(void);

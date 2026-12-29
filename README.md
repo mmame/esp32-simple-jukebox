@@ -83,7 +83,8 @@ The page is embedded in the firmware (`main/web/index.html`, no internet needed)
 * **Firmware update:** the page installs the `-ota.bin` image. An image that is not an app image of this project
   (for example the full image) is rejected. An interrupted update changes nothing (the player keeps its firmware) and is retried.
 * **Connection** (System tab, `GET /api/diag`): signal strength, devices that dropped out, free internal memory and the reason of the
-  last restart, to tell radio, memory and power problems apart.
+  last restart, to tell radio, memory and power problems apart. After a crash it also shows the task and the backtrace (kept in
+  RTC memory until the next power cycle); look the addresses up in the symbol table of the build log or with `addr2line` and the ELF file.
 
 If the page is slow or an upload stops: switch mobile data and VPN off on the phone (it may leave a Wi-Fi without internet), keep the screen on
 and stay close to the player. An upload without any data for 30 s is given up, so the player is ready for the next attempt.

@@ -193,11 +193,21 @@ static void upload_enter(void)
 static void upload_leave(void)
 {
     upload_box_hide();
+    /* The HTTP task may be waiting for the LVGL lock (screenshot) while web_server_stop() waits for the HTTP task */
+    lv_unlock();
     upload_mode_stop();
+    lv_lock();
     board_lcd_set_low_bandwidth(false);
 
-    /* the library changed: rescan and rebuild the album page (player_reset() already ran in upload_mode_start) */
-    library_scan();
+    /* The library changed: rescan and rebuild the album page. The scan frees the old list, so nothing may use it any more:
+     * the player forgets it (again, in case something started it since upload_mode_start) and the old page goes first. */
+    const bool player_idle = player_reset();
+    if (s_content)
+        lv_obj_delete(s_content);
+    s_content = s_card = s_badge = s_title = NULL;
+    s_arrows[0] = s_arrows[1] = NULL;
+    if (player_idle)        /* otherwise the old list is still in use: keep it rather than crash */
+        library_scan();
     s_current = -1;
     lv_image_cache_drop(NULL);
     lv_image_header_cache_drop(NULL);
@@ -213,6 +223,8 @@ static void upload_leave(void)
 static void on_cover(lv_event_t *e)
 {
     (void)e;
+    if (s_upload_active)
+        return;     /* the library is about to be replaced */
     s_autostart = false;
     if (s_current == s_shown && s_ev_state != PLAYER_STOPPED)
     {
@@ -297,7 +309,7 @@ static void browse(int idx)
 
 static void on_button(lv_event_t *e)
 {
-    if (s_upload_active && !s_upload_box)
+    if (s_upload_active && (!s_upload_box || (action_t)(intptr_t)lv_event_get_user_data(e) != ACT_UPLOAD_DONE))
         return;     /* WiFi is being switched off behind the scenes: nothing else to do until the library is back */
     switch ((action_t)(intptr_t)lv_event_get_user_data(e))
     {
