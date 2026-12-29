@@ -48,8 +48,9 @@ jobs:
           name: debug-symbols
           path: build/esp32-cyd-musicplayer.elf
 
-  # A pushed tag (v1.2.3) becomes a release with the two images. Title and text come from the message of the
-  # annotated tag (git tag -a --cleanup=whitespace -F notes.md v1.2.3).
+  # A tag v1.2.3 gets a release with the two images. If the release was created on the GitHub website (which creates the
+  # tag), only the images are added. For a tag pushed with git, title and text come from its message
+  # (git tag -a --cleanup=whitespace -F notes.md v1.2.3).
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: build
@@ -68,10 +69,13 @@ jobs:
           name: firmware
           path: release
 
-      - name: Release anlegen
+      - name: Binaries an das Release haengen
         run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" release/*.bin --clobber
+            exit 0
+          fi
           git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
           git for-each-ref --format='%(contents:body)' "refs/tags/$TAG" > notes.md
-          (cd release && printf '\n## SHA-256\n\n' && sha256sum *.bin | sed 's/^/    /') >> notes.md
           gh release create "$TAG" release/*.bin --verify-tag --prerelease --notes-file notes.md \
             --title "$(git for-each-ref --format='%(contents:subject)' "refs/tags/$TAG")"
