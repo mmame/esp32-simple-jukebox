@@ -15,6 +15,8 @@ static const char *TAG = "wifi_ap";
 
 static esp_netif_t *s_netif;
 static bool s_running;
+static volatile unsigned s_drops;
+static volatile int s_last_reason;
 
 /* Who joins / leaves, with the reason code (200+ = beacon timeout, 8 = leaving, 15 = handshake timeout, ...). */
 static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
@@ -27,7 +29,25 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
     else if (id == WIFI_EVENT_AP_STADISCONNECTED)
     {
         const wifi_event_ap_stadisconnected_t *e = data;
+        s_drops++;
+        s_last_reason = e->reason;
         ESP_LOGW(TAG, "station " MACSTR " left, reason %d", MAC2STR(e->mac), e->reason);
+    }
+}
+
+void wifi_ap_get_stats(wifi_ap_stats_t *out)
+{
+    wifi_sta_list_t list = { 0 };
+    memset(out, 0, sizeof(*out));
+    out->drops = s_drops;
+    out->last_reason = s_last_reason;
+    if (!s_running || esp_wifi_ap_get_sta_list(&list) != ESP_OK)
+        return;
+    out->clients = list.num;
+    for (int i = 0; i < list.num; i++)
+    {
+        if (i == 0 || list.sta[i].rssi < out->rssi)
+            out->rssi = list.sta[i].rssi;
     }
 }
 
@@ -53,6 +73,15 @@ esp_err_t wifi_ap_start(void)
     ret = esp_wifi_init(&init_cfg);
     if (ret != ESP_OK)
     {
+        /* not enough internal RAM for the configured buffers: slower with fewer ones, but better than no WiFi */
+        ESP_LOGW(TAG, "esp_wifi_init: %s, trying again with fewer buffers", esp_err_to_name(ret));
+        init_cfg.static_rx_buf_num = 6;
+        init_cfg.static_tx_buf_num = 6;
+        init_cfg.rx_ba_win = 4;
+        ret = esp_wifi_init(&init_cfg);
+    }
+    if (ret != ESP_OK)
+    {
         esp_netif_destroy_default_wifi(s_netif);
         return ret;
     }
@@ -66,9 +95,19 @@ esp_err_t wifi_ap_start(void)
     cfg.ap.max_connection = 4;
     cfg.ap.authmode = WIFI_AUTH_WPA2_PSK;
 
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &cfg));
-    ESP_ERROR_CHECK(esp_wifi_start());
+    ret = esp_wifi_set_mode(WIFI_MODE_AP);
+    if (ret == ESP_OK)
+        ret = esp_wifi_set_config(WIFI_IF_AP, &cfg);
+    if (ret == ESP_OK)
+        ret = esp_wifi_start();
+    if (ret != ESP_OK)
+    {
+        ESP_LOGE(TAG, "cannot start the AP: %s", esp_err_to_name(ret));
+        esp_wifi_deinit();
+        esp_netif_destroy_default_wifi(s_netif);
+        s_netif = NULL;
+        return ret;
+    }
     esp_wifi_set_ps(WIFI_PS_NONE);
     /* 20 MHz instead of the default 40 MHz channel: much less sensitive to interference and weak signal */
     esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);

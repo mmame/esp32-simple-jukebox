@@ -9,5 +9,13 @@
 
 /** Starts the WPA2 access point (address 192.168.4.1). */
 esp_err_t wifi_ap_start(void);
+typedef struct {
+    int clients;            /* stations connected now */
+    int rssi;               /* signal of the weakest one in dBm, 0 if none */
+    unsigned drops;         /* stations that left since the player started */
+    int last_reason;        /* reason code of the last one */
+} wifi_ap_stats_t;
+
+void wifi_ap_get_stats(wifi_ap_stats_t *out);
 /** Stops the AP and releases all WiFi memory. */
 void wifi_ap_stop(void);

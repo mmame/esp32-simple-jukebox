@@ -27,6 +27,8 @@ jobs:
           . "$IDF_PATH/export.sh"
           date -u '+%Y-%m-%d %H:%M:%S' > build_stamp.txt
           idf.py build
+          grep -E 'SPIRAM_TRY_ALLOCATE|STATIC_[RT]X_BUFFER|RX_BA_WIN|LWIP_MAX_SOCKETS|LWIP_TCP_(WND|SND)|BOUNCE_BUFFER' sdkconfig
+          idf.py size
           mkdir -p release
           cp build/esp32-cyd-musicplayer.bin release/esp32-cyd-musicplayer-ota.bin
           idf.py merge-bin -o "$PWD/release/esp32-cyd-musicplayer-full.bin" -f raw

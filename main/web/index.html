@@ -145,7 +145,7 @@
     <div class="hint" id="version"></div>
     <p><input id="fw" type="file" accept=".bin"></p>
     <button id="fw-go">Install update</button>
-    <div class="hint">Use the file ending in <code>-ota.bin</code>. The player restarts afterwards.</div>
+    <div class="hint">Use the file ending in <code>-ota.bin</code>. The player restarts afterwards. On a phone, switch mobile data off first, otherwise it may leave this Wi-Fi.</div>
     <div class="bar"><i id="fw-progress"></i></div>
     <div id="fw-status" class="hint"></div>
   </section>
@@ -154,6 +154,12 @@
     <h2>Screenshot</h2>
     <p><a class="btn" href="/screenshot.png" download="screenshot.png" style="text-decoration:none;display:inline-block">Save screenshot</a></p>
     <div class="hint">The current screen of the player as a PNG, without this Wi-Fi box. Handy for documentation.</div>
+  </section>
+
+  <section>
+    <h2>Connection</h2>
+    <div id="diag" class="hint" style="white-space:pre-line"></div>
+    <p><button id="diag-go">Refresh</button></p>
   </section>
 
   <p class="hint">Open source (MIT): <a href="https://github.com/mmame/esp32-simple-jukebox" target="_blank" rel="noopener">github.com/mmame/esp32-simple-jukebox</a>
@@ -181,22 +187,97 @@ const q = s => encodeURIComponent(s);
 function setStatus(msg, cls) { const s = $("status"); s.textContent = msg; s.className = cls || ""; }
 function setProgress(f) { $("progress").style.width = Math.round(Math.max(0, Math.min(1, f)) * 100) + "%"; }
 
-function xhr(method, url, body, onprog) {
+/* The player answers one request at a time. Everything on this page goes through this queue, so the browser never opens a
+ * bunch of connections that the player then has to drop. */
+let netTail = Promise.resolve();
+function net(job) {
+  const p = netTail.then(job);
+  netTail = p.catch(() => {});
+  return p;
+}
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const LOST = "connection to the player lost";
+let active = null;          // the request that runs now
+let closing = false;        // "Done" was pressed: nothing new is started
+
+function xhrOnce(method, url, body, onprog, stallMs) {
   return new Promise((resolve, reject) => {
     const x = new XMLHttpRequest();
+    let sent = 0, timer;
+    const lost = msg => { clearTimeout(timer); reject(Object.assign(new Error(msg), { lost: true, sent })); };
+    // gives up when nothing moves any more, instead of waiting forever
+    const alive = () => { clearTimeout(timer); timer = setTimeout(() => { lost("the player does not answer"); x.abort(); }, stallMs); };
     x.open(method, url);
-    if (onprog) x.upload.onprogress = e => e.lengthComputable && onprog(e.loaded / e.total);
-    x.onload = () => x.status < 300 ? resolve(x.responseText) : reject(new Error(x.responseText || "HTTP " + x.status));
-    x.onerror = () => reject(new Error("connection to the player lost"));
+    x.upload.onprogress = e => {
+      alive();
+      if (!e.lengthComputable || !e.total) return;
+      sent = e.loaded / e.total;
+      if (onprog) onprog(sent);
+    };
+    x.onprogress = alive;
+    x.onload = () => {
+      clearTimeout(timer);
+      x.status < 300 ? resolve(x.responseText) : reject(new Error(x.responseText || "HTTP " + x.status));
+    };
+    x.onerror = () => lost(LOST);
+    x.onabort = () => lost("stopped");
+    active = x;
+    alive();
     x.send(body);
   });
 }
 
+/* tries > 1 only for requests that may safely run twice; an error answer from the player is never repeated */
+function xhr(method, url, body, onprog, tries = 1, stallMs = 60000) {
+  return net(async () => {
+    for (let n = 1; ; n++) {
+      if (closing) throw new Error("stopped");
+      try { return await xhrOnce(method, url, body, onprog, stallMs); }
+      catch (e) { if (!e.lost || n >= tries || closing) throw e; }
+      await sleep(1500 * n);
+    }
+  });
+}
+const getJson = async url => JSON.parse(await xhr("GET", url, null, null, 3, 20000));
+const postJson = async url => JSON.parse(await xhr("POST", url, null, null, 2, 20000));
+
+/* ---------- covers: one after the other, only those on the screen, never during an upload ---------- */
+
+const coverQueue = [];
+let coversRunning = false;
+const coverBump = {};       // album -> counter, for a cover changed in this session
+const coverSeen = new IntersectionObserver(entries => {
+  for (const e of entries) if (e.isIntersecting) { coverSeen.unobserve(e.target); coverQueue.push(e.target); }
+  loadCovers();
+}, { rootMargin: "150px" });
+
+function loadCover(img) {
+  return new Promise(res => {
+    const done = ok => { clearTimeout(timer); img.onload = img.onerror = null; if (!ok) img.removeAttribute("src"); res(ok); };
+    const timer = setTimeout(() => done(false), 15000);
+    img.onload = () => done(true);
+    img.onerror = () => done(false);
+    img.src = img.dataset.src;
+  });
+}
+async function loadCovers() {
+  if (coversRunning) return;
+  coversRunning = true;
+  while (coverQueue.length && !busy && !closing) {
+    const img = coverQueue.shift();
+    if (!img.isConnected) continue;
+    let ok = true;
+    await net(async () => { if (busy) coverQueue.unshift(img); else ok = await loadCover(img); });
+    if (!ok && (img.tries = (img.tries || 0) + 1) < 3) { coverQueue.push(img); await sleep(1000); }
+  }
+  coversRunning = false;
+}
+function setBusy(b) { busy = b; $("upload").disabled = $("fw-go").disabled = b; if (!b) loadCovers(); }
+
 /* ---------- library list ---------- */
 
 async function refresh() {
-  const r = await fetch("/api/albums");
-  library = await r.json();
+  library = JSON.parse(await xhr("GET", "/api/albums", null, null, 3, 60000));
   library.albums.sort((a, b) => a.name.localeCompare(b.name));
 
   const used = library.total - library.free;
@@ -205,14 +286,20 @@ async function refresh() {
   $("version").textContent = "Firmware build " + library.version;
 
   const list = $("albums");
+  coverSeen.disconnect();
+  coverQueue.length = 0;
   list.replaceChildren();
   if (!library.albums.length) list.append(el("p", { className: "hint", textContent: "No music yet." }));
   const dl = $("album-list");
   dl.replaceChildren();
   for (const a of library.albums) {
     dl.append(el("option", { value: a.name }));
-    const thumb = a.cover ? el("img", { src: "/api/cover?album=" + q(a.name) + "&v=" + Date.now(), alt: "" })
+    const thumb = a.cover ? el("img", { alt: "" })
                           : el("div", { className: "ph", textContent: "♪" });
+    if (a.cover) {
+      thumb.dataset.src = `/api/cover?album=${q(a.name)}&v=${a.cover_v || 0}-${coverBump[a.name] || 0}`;
+      coverSeen.observe(thumb);
+    }
     const tracks = el("ul", { className: "tracks" });
     a.tracks.sort((x, y) => x.name.localeCompare(y.name));
     for (const t of a.tracks) {
@@ -245,27 +332,29 @@ async function refresh() {
   }
 }
 
+function reload() { return refresh().catch(e => setStatus("Cannot read the music list: " + e.message, "err")); }
+
 async function removeTrack(album, file) {
   if (!confirm("Delete this song?\n" + file)) return;
   try { await xhr("DELETE", `/api/file?album=${q(album)}&file=${q(file)}`); } catch (e) { alert(e.message); }
-  refresh();
+  reload();
 }
 async function removeAlbum(album) {
   if (!confirm("Delete the whole album and all its songs?\n" + album)) return;
   try { await xhr("DELETE", "/api/album?album=" + q(album)); } catch (e) { alert(e.message); }
-  refresh();
+  reload();
 }
 
 async function renameAlbum(album) {
   const to = cleanName(prompt("New album name:", album) || "", 60);
   if (!to || to === album) return;
   try { await xhr("POST", `/api/rename?album=${q(album)}&to=${q(to)}`); } catch (e) { alert(e.message); }
-  refresh();
+  reload();
 }
 async function changeCover(album, file) {
   if (!file) return;   // the album name is already known, nothing to type
-  try { await xhr("PUT", `/api/file?album=${q(album)}&file=cover.jpg`, await coverBlob(file)); } catch (e) { alert(e.message); }
-  refresh();
+  try { await xhr("PUT", `/api/file?album=${q(album)}&file=cover.jpg`, await coverBlob(file), null, 3); coverBump[album] = Date.now(); } catch (e) { alert(e.message); }
+  reload();
 }
 
 /* ---------- pending songs ---------- */
@@ -400,19 +489,20 @@ $("upload").onclick = async () => {
   if (!album) return setStatus("Please enter an album name.", "err");
   if (!pending.length && !coverFile) return setStatus("Choose a cover and/or some songs.", "err");
 
-  busy = true;
-  $("upload").disabled = true;
+  setBusy(true);
   try {
     if (coverFile) {
       setStatus("Preparing cover ...");
-      await xhr("PUT", `/api/file?album=${q(album)}&file=cover.jpg`, await coverBlob(coverFile), setProgress);
+      await xhr("PUT", `/api/file?album=${q(album)}&file=cover.jpg`, await coverBlob(coverFile), setProgress, 3);
+      coverBump[album] = Date.now();
     }
     const existing = library.albums.find(a => a.name.toLowerCase() === album.toLowerCase());
     let next = 1;
     if (existing) for (const t of existing.tracks) { const m = /^(\d+)_/.exec(t.name); if (m) next = Math.max(next, +m[1] + 1); }
 
-    for (let i = 0; i < pending.length; i++) {
-      const f = pending[i], label = `Song ${i + 1} of ${pending.length}: ${f.name}`;
+    const songs = [...pending];
+    for (let i = 0; i < songs.length; i++) {
+      const f = songs[i], label = `Song ${i + 1} of ${songs.length}: ${f.name}`;
       setProgress(0);
       let blob;
       const start = await mp3Start(f);
@@ -423,21 +513,19 @@ $("upload").onclick = async () => {
         blob = await convertToMp3(f, p => setProgress(p));
       }
       setStatus(label + " - uploading ...");
-      await xhr("PUT", `/api/file?album=${q(album)}&file=${q(trackFileName(f.name, next++))}`, blob, setProgress);
+      await xhr("PUT", `/api/file?album=${q(album)}&file=${q(trackFileName(f.name, next++))}`, blob, setProgress, 3);
+      pending = pending.filter(p => p !== f);     // sent: trying again after a failure continues with the next song
+      renderPending();
     }
     setProgress(1);
     setStatus("Done. Press \"Done\" at the top when you have finished adding music.", "ok");
-    pending = [];
-    renderPending();
     $("cover").value = "";
     $("cover-prev").getContext("2d").clearRect(0, 0, 120, 120);
-    await refresh();
   } catch (e) {
-    setStatus("Failed: " + e.message, "err");
-  } finally {
-    busy = false;
-    $("upload").disabled = false;
+    setStatus("Failed: " + e.message + (pending.length ? ". The songs still in the list were not sent: press Upload to continue." : ""), "err");
   }
+  await refresh().catch(() => {});      // the next upload needs the current track numbers
+  setBusy(false);
 };
 
 /* ---------- firmware ---------- */
@@ -446,22 +534,51 @@ $("fw-go").onclick = async () => {
   const f = $("fw").files[0], st = $("fw-status");
   if (!f) return st.textContent = "Choose the -ota.bin file first.";
   if (!confirm("Install this firmware? The player restarts.")) return;
-  $("fw-go").disabled = true;
-  st.textContent = "Uploading ...";
+  if (busy) return st.textContent = "Another upload is still running.";
+  const bar = p => $("fw-progress").style.width = Math.round(p * 100) + "%";
+  setBusy(true);
   try {
-    await xhr("POST", "/api/ota", f, p => $("fw-progress").style.width = Math.round(p * 100) + "%");
+    await checkImage(f);
+    for (let n = 1; ; n++) {
+      st.textContent = "Uploading" + (n > 1 ? ` (attempt ${n} of 3)` : "") + " ... keep this page open and the screen on.";
+      bar(0);
+      try {
+        await xhr("POST", "/api/ota", f, p => {
+          bar(p);
+          if (p === 1) st.textContent = "Checking and installing ...";
+        });
+        break;
+      } catch (e) {
+        // an interrupted update changes nothing on the player, so it can simply start again
+        if (!e.lost || e.sent === 1 || n >= 3) throw e;
+        st.textContent = "Connection lost, trying again ...";
+        await sleep(3000);
+      }
+    }
     st.textContent = "Installed. The player is restarting; you can close this page.";
   } catch (e) {
-    st.textContent = "Failed: " + e.message;
-    $("fw-go").disabled = false;
+    st.textContent = e.sent === 1 ? "The connection ended after the whole file was sent. If the player restarts now, the update was installed."
+                                  : "Failed: " + e.message + ". The player keeps its current firmware.";
   }
+  setBusy(false);
 };
+
+// Same checks as on the player, but before anything is sent.
+async function checkImage(f) {
+  const b = new Uint8Array(await f.slice(0, 112).arrayBuffer());
+  const magic = b.length === 112 ? new DataView(b.buffer).getUint32(32, true) : 0;
+  const name = String.fromCharCode(...b.slice(80, 112)).split("\0")[0];
+  if (b[0] !== 0xe9 || magic !== 0xabcd5432 || name !== "esp32-cyd-musicplayer")
+    throw new Error("this is not an update file for the player (use the file ending in -ota.bin, unzipped)");
+}
 
 /* ---------- finish ---------- */
 
 $("done").onclick = async () => {
   if (busy && !confirm("An upload is still running. Stop and finish anyway?")) return;
-  try { await xhr("POST", "/api/done"); } catch (e) { /* the player may already be gone */ }
+  closing = true;
+  if (active) active.abort();
+  try { await xhrOnce("POST", "/api/done", null, null, 15000); } catch (e) { /* the player may already be gone */ }
   document.body.replaceChildren(el("main", {}, el("h1", { textContent: "All done" }),
     el("p", { textContent: "The player is back in normal mode. You can close this page." })));
 };
@@ -469,7 +586,7 @@ $("done").onclick = async () => {
 // display dimming: timeout and brightness, stored on the player
 async function loadSettings() {
   try {
-    const s = await (await fetch("/api/settings")).json();
+    const s = await getJson("/api/settings");
     $("dim-s").value = s.dim_s;
     $("dim-s").max = s.dim_s_max;
     $("dim-level").min = s.dim_level_min;
@@ -481,9 +598,7 @@ async function loadSettings() {
 $("dim-level").oninput = () => { $("dim-level-val").textContent = $("dim-level").value; };
 $("dim-save").onclick = async () => {
   try {
-    const r = await fetch(`/api/settings?dim_s=${encodeURIComponent($("dim-s").value || 0)}&dim_level=${$("dim-level").value}`, { method: "POST" });
-    if (!r.ok) throw new Error(await r.text());
-    const s = await r.json();
+    const s = await postJson(`/api/settings?dim_s=${encodeURIComponent($("dim-s").value || 0)}&dim_level=${$("dim-level").value}`);
     $("dim-s").value = s.dim_s;
     $("dim-level").value = s.dim_level;
     $("dim-level-val").textContent = s.dim_level;
@@ -499,7 +614,7 @@ function showEq() {
 }
 async function loadEq() {
   try {
-    const e = await (await fetch("/api/eq")).json();
+    const e = await getJson("/api/eq");
     $("eq-bass").max = $("eq-treble").max = e.max;
     $("eq-bass").value = e.bass;
     $("eq-treble").value = e.treble;
@@ -508,8 +623,7 @@ async function loadEq() {
 }
 async function saveEq() {
   try {
-    const r = await fetch(`/api/eq?bass=${$("eq-bass").value}&treble=${$("eq-treble").value}`, { method: "POST" });
-    if (!r.ok) throw new Error(await r.text());
+    await postJson(`/api/eq?bass=${$("eq-bass").value}&treble=${$("eq-treble").value}`);
     $("eq-status").textContent = "Saved.";
   } catch (e) { $("eq-status").textContent = "Failed: " + e.message; }
 }
@@ -522,7 +636,7 @@ loadEq();
 // access point name and password
 async function loadWifi() {
   try {
-    const w = await (await fetch("/api/wifi")).json();
+    const w = await getJson("/api/wifi");
     $("wifi-ssid").value = w.ssid;
     $("wifi-pass").value = w.password;
   } catch (e) { $("wifi-status").textContent = "Cannot read the Wi-Fi settings."; }
@@ -531,8 +645,7 @@ $("wifi-save").onclick = async () => {
   const ssid = $("wifi-ssid").value, pass = $("wifi-pass").value;
   if (!ssid || pass.length < 8) { $("wifi-status").textContent = "Name required, password at least 8 characters."; return; }
   try {
-    const r = await fetch(`/api/wifi?ssid=${encodeURIComponent(ssid)}&password=${encodeURIComponent(pass)}`, { method: "POST" });
-    if (!r.ok) throw new Error(await r.text());
+    await postJson(`/api/wifi?ssid=${encodeURIComponent(ssid)}&password=${encodeURIComponent(pass)}`);
     $("wifi-status").textContent = "Saved. Used the next time the Wi-Fi is switched on.";
   } catch (e) { $("wifi-status").textContent = "Failed: " + e.message; }
 };
@@ -541,7 +654,7 @@ loadWifi();
 // battery (only with the ADS1115): percent, smoothed and instantaneous voltage, voltage at the ADC input
 async function pollBattery() {
   try {
-    const b = await (await fetch("/api/battery")).json();
+    const b = JSON.parse(await xhr("GET", "/api/battery", null, null, 1, 10000));
     $("battery").textContent = b.present
       ? `Battery: ${b.charging ? "charging (" + b.percent + " % is too high while charging)" : b.percent + " %"}, ${b.volts.toFixed(3)} V (smoothed), ${b.instant.toFixed(3)} V now, ADC input ${b.adc.toFixed(3)} V` + (b.external ? " (external supply)" : "")
       : "";
@@ -551,21 +664,44 @@ async function pollBattery() {
 }
 async function calibrate(volts) {
   try {
-    const r = await fetch(`/api/battery?volts=${volts}`, { method: "POST" });
-    if (!r.ok) throw new Error(await r.text());
+    await postJson(`/api/battery?volts=${volts}`);
     await pollBattery();
   } catch (e) { $("cal-status").textContent = "Failed: " + e.message; }
 }
 $("cal-go").onclick = () => { if ($("cal-volts").value) calibrate($("cal-volts").value); };
 $("cal-reset").onclick = () => calibrate(0);
-setInterval(pollBattery, 3000);
-pollBattery();
+
+// memory, signal and restart reason: tells apart why a connection is bad
+async function loadDiag() {
+  try {
+    const d = JSON.parse(await xhr("GET", "/api/diag", null, null, 1, 10000));
+    const kb = n => Math.round(n / 1024) + " KB";
+    $("diag").textContent = [
+      `Signal: ${d.rssi} dBm (${d.rssi > -60 ? "good" : d.rssi > -75 ? "fair" : "weak"}), devices connected: ${d.clients}`,
+      `Devices that left the Wi-Fi: ${d.drops}` + (d.drops ? ` (last reason code ${d.last_reason})` : ""),
+      `Internal memory: ${kb(d.ram_free)} free, lowest ${kb(d.ram_min)}, largest block ${kb(d.ram_block)}; PSRAM: ${kb(d.psram_free)} free`,
+      `Running for ${Math.floor(d.uptime_s / 60)} min, last start: ${d.reset}`,
+      `Last failed upload: ${d.last_error || "none"}`].join("\n");
+  } catch (e) { $("diag").textContent = "Cannot read the values: " + e.message; }
+}
+$("diag-go").onclick = loadDiag;
+
+// live values only for the tab that shows them, and never during an upload
+(async () => {
+  for (;; await sleep(5000)) {
+    if (busy || document.hidden) continue;
+    if (!$("tab-settings").hidden) await pollBattery();
+  }
+})();
 
 // tabs: Music / Settings / System, the choice survives a reload (#settings)
 function showTab(name) {
   for (const b of document.querySelectorAll("nav button")) b.setAttribute("aria-selected", b.dataset.tab === name);
   for (const t of document.querySelectorAll(".tab")) t.hidden = t.id !== "tab-" + name;
   history.replaceState(null, "", "#" + name);
+  if (busy) return;
+  if (name === "settings") pollBattery();
+  if (name === "system") loadDiag();
 }
 for (const b of document.querySelectorAll("nav button")) b.onclick = () => showTab(b.dataset.tab);
 showTab(["music", "settings", "system"].includes(location.hash.slice(1)) ? location.hash.slice(1) : "music");

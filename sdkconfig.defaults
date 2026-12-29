@@ -72,6 +72,14 @@ CONFIG_LWIP_TCP_SND_BUF_DEFAULT=16384
 CONFIG_LWIP_TCP_WND_DEFAULT=16384
 CONFIG_LWIP_TCP_RECVMBOX_SIZE=16
 
+# WiFi reliability: network buffers go to PSRAM first. In internal RAM a few connections with 16 KB windows each could use up
+# the memory that the WiFi driver needs. The driver's own (static) buffers stay in internal RAM, about 1.6 KB each.
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=10
+CONFIG_ESP_WIFI_STATIC_TX_BUFFER=y
+CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=10
+CONFIG_ESP_WIFI_RX_BA_WIN=6
+
 # Faster boot (less time with an undefined amplifier input): no PSRAM test, no image hash check on power-up,
 # bootloader only prints errors
 CONFIG_SPIRAM_MEMTEST=n

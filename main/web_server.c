@@ -9,6 +9,7 @@
 #include "cJSON.h"
 #include "esp_app_desc.h"
 #include "esp_app_format.h"
+#include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
@@ -23,11 +24,15 @@
 #include "volume_pot.h"
 #include "web_server.h"
 #include "screenshot.h"
+#include "wifi_ap.h"
 
 static const char *TAG = "web_server";
 
 #define NAME_MAX_LEN    96
 #define IO_BUF_SIZE     8192
+#define OTA_BUF_SIZE    65536   /* one flash erase block */
+#define RECV_TIMEOUT_S  5       /* per attempt */
+#define RECV_ATTEMPTS   6       /* an upload without any data for 30 s is given up: the server handles one request at a time */
 
 extern const uint8_t index_html_start[] asm("_binary_index_html_start");
 extern const uint8_t index_html_end[] asm("_binary_index_html_end");
@@ -36,6 +41,7 @@ extern const uint8_t lame_js_end[] asm("_binary_lame_min_js_end");
 
 static httpd_handle_t s_server;
 static void (*s_on_done)(void);
+static char s_last_error[96];   /* last failed upload or update, for /api/diag; only fixed texts, no user input */
 
 /* ---------- helpers ---------- */
 
@@ -105,6 +111,21 @@ static esp_err_t send_ok(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, "{\"ok\":true}");
+}
+
+/* httpd_req_recv() that rides out short interruptions but never waits forever for a client that is gone. */
+static int recv_body(httpd_req_t *req, char *buf, size_t len)
+{
+    int n = HTTPD_SOCK_ERR_TIMEOUT;
+    for (int i = 0; i < RECV_ATTEMPTS && n == HTTPD_SOCK_ERR_TIMEOUT; i++)
+        n = httpd_req_recv(req, buf, len);
+    return n;
+}
+
+static void note_error(const char *what, const char *err, size_t missing)
+{
+    snprintf(s_last_error, sizeof(s_last_error), "%s: %s, %u bytes missing", what, err, (unsigned)missing);
+    ESP_LOGW(TAG, "%s", s_last_error);
 }
 
 /* ---------- static pages ---------- */
@@ -203,7 +224,8 @@ static esp_err_t api_albums(httpd_req_t *req)
         jstr(j, e->d_name);
         jraw(j, ",\"tracks\":[");
 
-        bool cover = false, first_track = true;
+        bool first_track = true;
+        unsigned long cover_size = 0;
         char path[272];     /* mount point + longest FAT name */
         snprintf(path, sizeof(path), SD_MOUNT_POINT "/%s", e->d_name);
         DIR *ad = opendir(path);
@@ -213,7 +235,10 @@ static esp_err_t api_albums(httpd_req_t *req)
             size_t n = strlen(f->d_name);
             if (strcasecmp(f->d_name, "cover.jpg") == 0)
             {
-                cover = true;
+                char cp[560];
+                struct stat cs;
+                snprintf(cp, sizeof(cp), "%s/%s", path, f->d_name);
+                cover_size = stat(cp, &cs) == 0 ? (unsigned long)cs.st_size : 0UL;
             }
             else if (n > 4 && strcasecmp(f->d_name + n - 4, ".mp3") == 0 && f->d_name[0] != '.')
             {
@@ -232,7 +257,10 @@ static esp_err_t api_albums(httpd_req_t *req)
         }
         if (ad)
             closedir(ad);
-        jraw(j, cover ? "],\"cover\":true}" : "],\"cover\":false}");
+        /* cover_v (the file size) goes into the cover URL, so the browser can cache covers and still notices a new one */
+        char tail[64];
+        snprintf(tail, sizeof(tail), "],\"cover\":%s,\"cover_v\":%lu}", cover_size ? "true" : "false", cover_size);
+        jraw(j, tail);
     }
     if (dir)
         closedir(dir);
@@ -266,7 +294,8 @@ static esp_err_t api_cover(httpd_req_t *req)
         return httpd_resp_send_404(req);
 
     httpd_resp_set_type(req, "image/jpeg");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    char v[24];
+    httpd_resp_set_hdr(req, "Cache-Control", get_param(req, "v", v, sizeof(v)) ? "max-age=2592000, immutable" : "no-store");
     char *buf = malloc(IO_BUF_SIZE);
     if (!buf)
     {
@@ -313,9 +342,7 @@ static esp_err_t api_file_put(httpd_req_t *req)
     int64_t t0 = esp_timer_get_time();
     while (remaining > 0)
     {
-        int n = httpd_req_recv(req, buf, remaining < IO_BUF_SIZE ? remaining : IO_BUF_SIZE);
-        if (n == HTTPD_SOCK_ERR_TIMEOUT)
-            continue;
+        int n = recv_body(req, buf, remaining < IO_BUF_SIZE ? remaining : IO_BUF_SIZE);
         if (n <= 0 || fwrite(buf, 1, n, f) != (size_t)n)
         {
             ok = false;
@@ -328,7 +355,7 @@ static esp_err_t api_file_put(httpd_req_t *req)
 
     if (!ok)
     {
-        ESP_LOGW(TAG, "upload of %s failed (%u bytes missing)", file, (unsigned)remaining);
+        note_error("song upload", remaining ? "connection lost or write failed" : "write failed", remaining);
         remove(tmp_path);
         if (remaining == 0)     /* all received but not written: card full */
         {
@@ -425,27 +452,39 @@ static esp_err_t api_ota(httpd_req_t *req)
     const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
     if (!part)
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no OTA partition");
+    if (req->content_len > part->size)
+        return bad_request(req, "the file is too big for an app image");
 
-    char *buf = malloc(IO_BUF_SIZE);
+    /* The flash is erased block by block (64 KB) while the image comes in. Erasing everything up front stalled the
+     * connection for seconds right after the start of the upload. */
+    size_t cap = OTA_BUF_SIZE;
+    char *buf = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf)
+    {
+        cap = 4096;
+        buf = malloc(cap);
+    }
     if (!buf)
         return httpd_resp_send_500(req);
 
     esp_ota_handle_t handle = 0;
     size_t remaining = req->content_len;
     size_t filled = 0;
-    bool started = false, ok = true;
+    bool started = false;
     const char *err = NULL;
     int64_t t0 = esp_timer_get_time();
 
-    while (remaining > 0 && ok)
+    while (remaining > 0)
     {
-        int n = httpd_req_recv(req, buf + filled, (remaining < IO_BUF_SIZE - filled ? remaining : IO_BUF_SIZE - filled));
-        if (n == HTTPD_SOCK_ERR_TIMEOUT)
-            continue;
+        size_t want = cap - filled;
+        if (want > remaining)
+            want = remaining;
+        if (want > IO_BUF_SIZE)
+            want = IO_BUF_SIZE;
+        int n = recv_body(req, buf + filled, want);
         if (n <= 0)
         {
-            err = "receive failed";
-            ok = false;
+            err = n == HTTPD_SOCK_ERR_TIMEOUT ? "no data received for too long" : "connection lost";
             break;
         }
         remaining -= n;
@@ -464,28 +503,28 @@ static esp_err_t api_ota(httpd_req_t *req)
                 strcmp(desc->project_name, esp_app_get_description()->project_name) != 0)
             {
                 err = "not an app image of this player (use the -ota.bin file)";
-                ok = false;
                 break;
             }
-            if (esp_ota_begin(part, req->content_len, &handle) != ESP_OK)
+            if (esp_ota_begin(part, OTA_WITH_SEQUENTIAL_WRITES, &handle) != ESP_OK)
             {
                 err = "ota begin failed";
-                ok = false;
                 break;
             }
             started = true;
         }
-        if (esp_ota_write(handle, buf, filled) != ESP_OK)
+        if (filled == cap || remaining == 0)
         {
-            err = "flash write failed";
-            ok = false;
-            break;
+            if (esp_ota_write(handle, buf, filled) != ESP_OK)
+            {
+                err = "flash write failed";
+                break;
+            }
+            filled = 0;
         }
-        filled = 0;
     }
     free(buf);
 
-    if (ok && started && esp_ota_end(handle) == ESP_OK && esp_ota_set_boot_partition(part) == ESP_OK)
+    if (!err && started && esp_ota_end(handle) == ESP_OK && esp_ota_set_boot_partition(part) == ESP_OK)
     {
         ESP_LOGI(TAG, "OTA ok (%u bytes, %lld ms), rebooting into %s", (unsigned)req->content_len,
                  (long long)((esp_timer_get_time() - t0) / 1000), part->label);
@@ -494,11 +533,48 @@ static esp_err_t api_ota(httpd_req_t *req)
         esp_restart();
         return ESP_OK;
     }
-    if (started && !ok)
+    if (started && err)
         esp_ota_abort(handle);
-    ESP_LOGW(TAG, "OTA failed: %s", err ? err : "image invalid");
-    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, err ? err : "image invalid");
+    if (!err)
+        err = "image invalid";
+    note_error("update", err, remaining);
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, err);
     return ESP_FAIL;
+}
+
+/* ---------- diagnostics ---------- */
+
+static const char *reset_reason(void)
+{
+    switch (esp_reset_reason())
+    {
+    case ESP_RST_POWERON:   return "power on";
+    case ESP_RST_SW:        return "software restart";
+    case ESP_RST_PANIC:     return "crash";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:       return "watchdog";
+    case ESP_RST_BROWNOUT:  return "supply voltage too low (brownout)";
+    default:                return "other";
+    }
+}
+
+/* GET /api/diag: numbers that tell memory, radio and power problems apart (System tab). */
+static esp_err_t api_diag(httpd_req_t *req)
+{
+    const uint32_t internal = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    wifi_ap_stats_t w;
+    wifi_ap_get_stats(&w);
+    char json[448];
+    snprintf(json, sizeof(json),
+             "{\"uptime_s\":%lld,\"reset\":\"%s\",\"ram_free\":%u,\"ram_min\":%u,\"ram_block\":%u,\"psram_free\":%u,"
+             "\"clients\":%d,\"rssi\":%d,\"drops\":%u,\"last_reason\":%d,\"last_error\":\"%s\"}",
+             (long long)(esp_timer_get_time() / 1000000), reset_reason(), (unsigned)heap_caps_get_free_size(internal),
+             (unsigned)heap_caps_get_minimum_free_size(internal), (unsigned)heap_caps_get_largest_free_block(internal),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM), w.clients, w.rssi, w.drops, w.last_reason, s_last_error);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(req, json);
 }
 
 /* Battery state for the page: {"present":false} or voltage (smoothed, instantaneous), ADC input voltage and percent. */
@@ -653,10 +729,17 @@ esp_err_t web_server_start(void (*on_done)(void))
     cfg.stack_size = 8192;
     cfg.core_id = 1;        // core 0 is busy with the display refill interrupt
     cfg.max_uri_handlers = 24;
-    cfg.max_open_sockets = 5;
-    cfg.recv_wait_timeout = 20;
-    cfg.send_wait_timeout = 20;
+    /* Browsers open up to 6 connections at once. With fewer sockets than that the server keeps closing connections the
+     * browser still uses. 7 is the maximum for LWIP_MAX_SOCKETS = 10 (the server needs 3 itself). */
+    cfg.max_open_sockets = 7;
+    cfg.recv_wait_timeout = RECV_TIMEOUT_S;
+    cfg.send_wait_timeout = 10;
     cfg.lru_purge_enable = true;
+    /* notice clients that left the WiFi without closing their connection (after about 20 s) */
+    cfg.keep_alive_enable = true;
+    cfg.keep_alive_idle = 8;
+    cfg.keep_alive_interval = 4;
+    cfg.keep_alive_count = 3;
     esp_err_t ret = httpd_start(&s_server, &cfg);
     if (ret != ESP_OK)
         return ret;
@@ -671,6 +754,7 @@ esp_err_t web_server_start(void (*on_done)(void))
         { .uri = "/api/album",     .method = HTTP_DELETE, .handler = api_album_delete },
         { .uri = "/api/rename",    .method = HTTP_POST,   .handler = api_album_rename },
         { .uri = "/api/ota",       .method = HTTP_POST,   .handler = api_ota },
+        { .uri = "/api/diag",      .method = HTTP_GET,    .handler = api_diag },
         { .uri = "/api/battery",   .method = HTTP_GET,    .handler = api_battery },
         { .uri = "/api/battery",   .method = HTTP_POST,   .handler = api_battery_calibrate },
         { .uri = "/screenshot.png", .method = HTTP_GET,   .handler = screenshot_send_png },

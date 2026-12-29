@@ -79,9 +79,15 @@ The page is embedded in the firmware (`main/web/index.html`, no internet needed)
 * **Display:** timeout until the backlight dims (seconds, 0 = never, default 90) and the dimmed brightness (130..255, default 190);
   stored in flash (NVS) and kept over restarts. API: `GET /api/settings`, `POST /api/settings?dim_s=..&dim_level=..`.
 * **Battery:** with the optional ADC the page shows percent, smoothed and instantaneous voltage and the voltage at the ADC input
-  (refreshed every 3 s, `GET /api/battery`), which helps to check the divider and the discharge curve.
+  (refreshed every 5 s while the Settings tab is open, `GET /api/battery`), which helps to check the divider and the discharge curve.
 * **Firmware update:** the page installs the `-ota.bin` image. An image that is not an app image of this project
-  (for example the full image) is rejected.
+  (for example the full image) is rejected. An interrupted update changes nothing (the player keeps its firmware) and is retried.
+* **Connection** (System tab, `GET /api/diag`): signal strength, devices that dropped out, free internal memory and the reason of the
+  last restart, to tell radio, memory and power problems apart.
+
+If the page is slow or an upload stops: switch mobile data and VPN off on the phone (it may leave a Wi-Fi without internet), keep the screen on
+and stay close to the player. An upload without any data for 30 s is given up, so the player is ready for the next attempt.
+Without a browser: `curl -H "Expect:" --data-binary @esp32-cyd-musicplayer-ota.bin http://192.168.4.1/api/ota`
 
 ### Scripting / AI agents
 
@@ -190,6 +196,8 @@ The folder name is the title shown on the cover. Files at the card root are igno
 
 ## Build and flash
 
+GitHub Actions builds every push (`.github/workflows/build.yml`): download `firmware` from the run under **Actions**.
+
 ESP-IDF 5.5.x, target ESP32-S3:
 
     idf.py set-target esp32s3
@@ -243,6 +251,9 @@ Bandwidth conflicts show up as brief sideways shifts of the picture. What works 
 * **Pixel clock must stay at 16 MHz.** 12 MHz makes the panel lose sync (it shows the RGBW test pattern); changing the clock at runtime too.
 * `CONFIG_LCD_RGB_RESTART_IN_VSYNC=y` resyncs the DMA every vblank, so WiFi traffic can never leave a permanent shift.
 * The MP3 decoder (libhelix) is linked into internal RAM (`main/linker.lf`) so decoding does not compete for PSRAM bandwidth.
+* The web server handles one request at a time, and browsers open up to 6 connections. The page therefore queues its requests and loads
+  covers one by one; the server allows 7 sockets, so it never has to close a connection the browser still uses.
+* Network buffers are in PSRAM (`CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP`), the internal RAM is left to the WiFi driver.
 * `CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384`: building the UI with 360 px covers overflows the default stack.
 
 Tried and dropped: no bounce buffer (fast but the shifts return), a single framebuffer with partial rendering (far too slow),
