@@ -1,0 +1,39 @@
+name: Firmware bauen
+
+on:
+  workflow_dispatch:
+  push:
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "enclosure/**"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v5.5.4
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Firmware bauen
+        run: |
+          git config --global --add safe.directory '*'
+          . "$IDF_PATH/export.sh"
+          date -u '+%Y-%m-%d %H:%M:%S' > build_stamp.txt
+          idf.py build
+          mkdir -p release
+          cp build/esp32-cyd-musicplayer.bin release/esp32-cyd-musicplayer-ota.bin
+          idf.py merge-bin -o "$PWD/release/esp32-cyd-musicplayer-full.bin" -f raw
+          ls -l release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: release/*.bin
+          if-no-files-found: error
