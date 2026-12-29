@@ -197,7 +197,8 @@ The folder name is the title shown on the cover. Files at the card root are igno
 
 ## Build and flash
 
-GitHub Actions builds every push (`.github/workflows/build.yml`): download `firmware` from the run under **Actions**.
+GitHub Actions builds every push (`.github/workflows/build.yml`): download `firmware` from the run under **Actions**. Pushing an annotated
+tag `v*` also creates a release with both images; the tag message becomes the release text.
 
 ESP-IDF 5.5.x, target ESP32-S3:
 
